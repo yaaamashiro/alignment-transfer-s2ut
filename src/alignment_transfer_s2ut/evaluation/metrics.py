@@ -17,7 +17,7 @@ def edit_distance(left, right):
     return previous[-1]
 
 
-def evaluate(args):
+def evaluate(args, *, asr_cache=None, previous_asr=None):
     rows = load_manifest(args.manifest, args.split)
     predictions = read_jsonl(args.predictions)
     by_id = {p["pair_id"]: p for p in predictions}
@@ -62,17 +62,50 @@ def evaluate(args):
             raise ValueError("synthetic smoke output cannot be used for ASR-BLEU research results")
         cfg = yaml.safe_load(Path(args.asr_config).read_text(encoding="utf-8"))
         pinned_model(cfg)
-        from transformers import pipeline
         from sacrebleu.metrics import BLEU
-        asr = pipeline("automatic-speech-recognition", model=cfg["model"], revision=cfg["revision"],
-                       device=args.device)
+        previous = read_json(previous_asr) if previous_asr and Path(previous_asr).is_file() else {}
+        old_contract = previous.get("evaluation_contract", {})
+        old_hypotheses = previous.get("asr_hypotheses", {})
+        if (previous.get("checkpoint_hash") != results["checkpoint_hash"]
+                or set(old_hypotheses) != set(by_id)
+                or any(old_contract.get(key) != value for key, value in contract.items()
+                       if key != "unit_artifacts_hash")):
+            old_hypotheses = {}
+        asr = None
         hypotheses = []
         for index, row in enumerate(rows):
-            if file_hash(by_id[row["pair_id"]]["en_audio"]) != by_id[row["pair_id"]]["generated_audio_hash"]:
+            key = row["pair_id"]
+            prediction = by_id[key]
+            audio_sha = prediction["generated_audio_hash"]
+            if file_hash(prediction["en_audio"]) != audio_sha:
                 raise ValueError("generated waveform changed before ASR evaluation")
-            wave, rate = waveform(by_id[row["pair_id"]]["en_audio"])
-            hypotheses.append(asr({"array": wave.numpy(), "sampling_rate": rate},
-                                  generate_kwargs=cfg.get("generate_kwargs", {}))["text"])
+            cache = Path(asr_cache) / (digest(key) + ".json") if asr_cache else None
+            identity = {"pair_id": key, "audio_sha256": audio_sha, "asr": contract["asr_config_hash"]}
+            if cache is not None and cache.is_file():
+                saved = read_json(cache)
+                if saved["identity"] != identity or not isinstance(saved["hypothesis"], str):
+                    raise ValueError("saved ASR hypothesis contract changed")
+                hypothesis = saved["hypothesis"]
+            elif key in old_hypotheses:
+                hypothesis = old_hypotheses[key]
+                if not isinstance(hypothesis, str):
+                    raise ValueError("invalid saved ASR hypothesis")
+            else:
+                if asr is None:
+                    from transformers import pipeline
+                    asr = pipeline("automatic-speech-recognition", model=cfg["model"], revision=cfg["revision"],
+                                   device=args.device)
+                try:
+                    wave, rate = waveform(prediction["en_audio"])
+                    hypothesis = asr({"array": wave.numpy(), "sampling_rate": rate},
+                                     generate_kwargs=cfg.get("generate_kwargs", {}))["text"]
+                except Exception as error:
+                    if cache is None:
+                        raise
+                    raise RuntimeError(f"ASR failed for Dev sample {key}; resume to retry") from error
+            if cache is not None and not cache.is_file():
+                write_json(cache, {"identity": identity, "hypothesis": hypothesis})
+            hypotheses.append(hypothesis)
             progress("evaluation ASR", index + 1, len(rows))
         bleu = BLEU(tokenize="13a")
         score = bleu.corpus_score(hypotheses, [[r["en_text"] for r in rows]])
