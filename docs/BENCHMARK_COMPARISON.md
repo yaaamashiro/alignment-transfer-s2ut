@@ -36,7 +36,7 @@ The Baseline and transfer conditions share the 400,000-update budget, initializa
 
 1. Use the same `EXPERIMENT_ID`, `TRANSFER_EXPERIMENT_ID`, and corpus settings as training.
 2. Restore the preprocessing artifacts and Baseline, then restore selected transfer models from completed, verified snapshots.
-3. Generate dev predictions with the common native fairseq generator and compare UER and optional ASR-BLEU.
+3. Generate full Dev predictions with the common native fairseq generator, score the selected metrics, and save paired results. [Final evaluation and recovery](FINAL_EVALUATION.md)
 
 Set `EVALUATE_S2UT=True` to evaluate S2UT. The three `COMPARE_*` transfer switches default to `False`, which evaluates the Baseline alone. Enable only completed transfer conditions. Validation and inference run teacher-free.
 

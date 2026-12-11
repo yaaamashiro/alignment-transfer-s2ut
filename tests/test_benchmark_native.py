@@ -623,3 +623,23 @@ def test_full_manifest_and_saved_unit_import(native_data, inline_name):
         import_units(canonical, unit_root, root / "prepared", root / "bad-import")
 
 __all__ = ['benchmark_runtime']  # pytest fixture exports
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_final_aux_runs_fairseq_decoder_and_reuses_its_own_benchmark_score(native_data, benchmark_runtime, monkeypatch, device):
+    from direct_s2st.s2ut.bleu_monitor import score
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
+    import final_evaluation as tool
+    root = native_data.root
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("Aux-BLEU CUDA smoke requires CUDA PyTorch")
+    checkpoint = Path(native_data.record["checkpoint"])
+    sha = file_hash(checkpoint)
+    args = Namespace(manifest=root / "manifest.jsonl", record=root / "baseline.json",
+                     device=device, output=root / "final-aux")
+    result = tool.score_aux(args)
+    refs = {row["pair_id"]: row["en_text"] for row in tool.dev_rows(args.manifest)}
+    assert result["scoring"] == score(result["rows"], refs)
+    assert result["scoring"]["samples"] == len(refs)
+    assert tool.score_aux(args) == result
+    assert file_hash(checkpoint) == sha

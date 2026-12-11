@@ -189,16 +189,16 @@ def test_training_text_stage_preserves_its_independent_paths_and_commands(tmp_pa
     assert str(ns["TEXT_WORK"]) != str(ns["RESTORED"])
 
 
-@pytest.mark.parametrize("include_transfer", [None, True])
+@pytest.mark.parametrize("include_transfer", [False, True])
 def test_evaluation_restores_models_and_scores_without_training(tmp_path, monkeypatch, include_transfer):
     source, ns = namespace(tmp_path, "evaluate")
     calls = []
     ns["RESEARCH_ROOT"] = tmp_path / "research"
     ns["BASELINE"] = tmp_path / "baseline.json"
     ns["MANIFEST"] = tmp_path / "manifest.jsonl"
-    if include_transfer is not None:
-        for name in ("DISTILLATION", "ANNEALED_DISTILLATION", "MASK_DISTILLATION"):
-            ns["COMPARE_" + name] = include_transfer
+    ns.update(BLASER=False, PAIRED_BOOTSTRAP=include_transfer)
+    for name in ("DISTILLATION", "ANNEALED_DISTILLATION", "MASK_DISTILLATION"):
+        ns["COMPARE_" + name] = include_transfer
     def execute_json(*args, **kw):
         validate_command(args[2], args[3:])
         calls.append(list(map(str, args)))
@@ -213,17 +213,43 @@ def test_evaluation_restores_models_and_scores_without_training(tmp_path, monkey
         calls.append(["python", "-m", module, *map(str, args)])
         if module == "alignment_transfer_s2ut.evaluate":
             write_json(Path(args[args.index("--output") + 1]), {"unit_error_rate": .2, "asr_bleu": None})
+    def final_stage(name, script, *args, output):
+        calls.append([name, script, *args])
+        if args[0] == "compare":
+            assert "--asr-bleu" in args and "--chrf" in args
+            assert ("--bootstrap" in args) == include_transfer
+            write_json(output / "comparison.json", {"models": [], "paired_bootstrap": [], "samples": 1453})
     display = ModuleType("IPython.display")
     display.Markdown = str
     display.display = lambda *a: None
     monkeypatch.setitem(__import__("sys").modules, "IPython.display", display)
-    ns.update(execute_json=execute_json, run=run)
+    exec(source["helpers"], ns)
+    ns.update(execute_json=execute_json, run=run, final_stage=final_stage)
     exec(source["restore-models"], ns)
     exec(source["evaluate"], ns)
     assert len([c for c in calls if c[2:4] == ["alignment_transfer_s2ut.colab_runtime", "restore-training"]]) == (3 if include_transfer else 0)
     assert len([c for c in calls if c[2:4] == ["alignment_transfer_s2ut.benchmark", "infer"]]) == (4 if include_transfer else 1)
+    for action in ("asr", "aux"):
+        assert len([c for c in calls if c[1:3] == ["final_evaluation.py", action]]) == (4 if include_transfer else 1)
     assert not any(c[2:4] == ["alignment_transfer_s2ut.benchmark", "train"] for c in calls)
     assert not any("alignment_transfer_s2ut.train_t2tt" in c for c in calls)
+
+
+def test_audio_metric_requires_a_completed_waveform_stage_when_generation_is_off(tmp_path):
+    source, ns = namespace(tmp_path, "evaluate")
+    exec(source["helpers"], ns)
+    calls = []
+    ns.update(GENERATE_WAVEFORMS=False, corpus_common=lambda **kw: calls.append("common"),
+              corpus_stage_audio=lambda: calls.append("audio"), corpus_prepare=lambda **kw: calls.append("data"),
+              corpus_baseline=lambda **kw: calls.append("baseline"))
+    with pytest.raises(ValueError, match="no completed waveform stage"):
+        exec(source["restore-inputs"], ns)
+    assert not calls
+    stage = Path(ns["PERSISTENT"]) / "stages/baseline-infer/snapshot-001/snapshot.json"
+    write_json(stage, {"identity": {"command": ["--vocoder-config"]}, "files": {"stage-complete.json": "verified-later"}})
+    exec(source["restore-inputs"], ns)
+    assert calls == ["common", "audio", "data", "baseline"]
+    assert ns["final_inference_paths"]("baseline", True)[1] == "baseline-infer"
 
 
 def test_evaluation_preprocessing_is_restore_only(tmp_path):
