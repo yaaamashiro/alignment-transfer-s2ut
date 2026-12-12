@@ -11,6 +11,7 @@ Open [evaluate.ipynb](../notebooks/colab/evaluate.ipynb) from the notebook relea
 | `EVALUATION_SPLIT` | `test` (default) or `dev` |
 | `TEST_CORPUS_ROOT` | Optional override. When blank, use `test_corpus_root` from YAML if set, otherwise the original `CORPUS_ROOT` |
 | `EVALUATE_S2UT`, `COMPARE_DISTILLATION` | On |
+| `EVALUATE_CASCADE` | Off by default. Enable for the additional speech baseline |
 | `COMPARE_ANNEALED_DISTILLATION`, `COMPARE_MASK_DISTILLATION` | Off unless the corresponding run is complete |
 | `GENERATE_WAVEFORMS` | On for the first audio evaluation |
 | `ASR_BLEU`, `ASR_CHRF`, `BLASER`, `AUX_BLEU`, `UER`, `PAIRED_BOOTSTRAP` | On |
@@ -26,6 +27,24 @@ Train supplies the parameter updates, vocabulary fitting and calibration batches
 Test uses the pinned frontend with the original dictionaries. Only UER needs reference units, extracted for Test with the registered HuBERT and KM100 configuration. No teacher, training, vocabulary fitting or checkpoint selection runs. Training BLEU backfill still uses Dev.
 
 Run all cells and authorize Drive and GitHub access during setup. The notebook restores the registered `checkpoint_best.pt` for each completed 400,000-update condition and runs source-only inference on all accepted pairs in the selected split. The checkpoint selected as best may have an earlier update number. The report records that number and the checkpoint SHA-256. Baseline-only evaluation is available with the transfer switches and paired bootstrap off.
+
+## Cascade
+
+Keep the settings above and enable `EVALUATE_CASCADE` for a joint comparison. For Cascade alone, turn off `EVALUATE_S2UT` and `PAIRED_BOOTSTRAP`. The notebook skips S2UT registrations, checkpoints, HuBERT and prepared Fairseq data. It uses the original common dataset lock and either the verified Test release or the published speech manifest and Dev WAV packs. Select at least one of ASR-BLEU, ASR-chrF and BLASER. Aux-BLEU and UER remain null for Cascade. Paired bootstrap retains the original S2UT comparisons.
+
+The independent inference environments use these pinned sources.
+
+| Stage | Implementation and assets |
+|---|---|
+| Japanese transcription | Benchmark `b0c0580b48a77f0113618438c60eb1f23c420e71` WhisperASR with the Whisper revision below |
+| Translation | Same benchmark NllbTranslator with `facebook/nllb-200-distilled-600M` at `f8d333a098d19b4fd9a8b18f94170487ad3f821d`, `jpn_Jpan` → `eng_Latn` |
+| English synthesis | Corpus `fd1a93049f997a0ef0640752e05aaa5e277d0e2c` KokoroBackend, `hexgrad/Kokoro-82M` at `f3ff3571791e39611d31c381e3a41a3af07b4987`, Kokoro 0.9.4, af_heart, speed 1.0, FP32, SoXR HQ, 16 kHz mono PCM16 |
+
+Run all cells on L4. New inference uses separate Python 3.12 environments for ASR/MT and Kokoro, with a shared Hugging Face cache and no inherited alignment PYTHONPATH during package checks. English evaluation ASR runs in the original alignment environment. BLASER uses the same SONAR environment and shared reference embeddings as S2UT. No corpus QC is applied to generated speech. Empty source transcription, empty translation and synthesis failures are retained in the per-pair JSONL. They contribute empty hypotheses to both text metrics. If any audio is missing, full BLASER is null and the report records the successful-only mean and counts separately.
+
+The notebook publishes separate `final-cascade-<scope>-*` stages under the experiment's Drive `stages/` directory for ASR, MT, TTS, evaluation ASR, BLASER and comparison. Rerun with unchanged settings after interruption. Disabling waveform generation requires published inference stages. The comparison contains `comparison.json`, `comparison.csv` and `<split>-cascade-pairs.jsonl`. Each S2UT comparison summary is scoped by revision to avoid overwriting earlier reports.
+
+For `experiment-001` and `test-43ec0be4e510877df2e3`, the notebook uses a read-only importer for the six completed `cascade-kokoro-<scope>-*` stages. It pins the original receipt hashes, verifies the consolidated ZIPs, audio members, upstream identities, ordered IDs and evaluator inputs, then recomputes corpus scores and the speech-score mean from saved results. It stops on mismatch. Original WAVs remain in the TTS ZIP. No temporary script is executed. The resulting comparison is published separately. In a joint run S2UT uses its own saved stages.
 
 ## Scoring
 
