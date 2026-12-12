@@ -93,7 +93,8 @@ def test_corpus_release_to_native_recipe(tmp_path, benchmark_runtime, monkeypatc
     assert prepared_lock["splits"] == {"train": 2, "dev": 1, "test": 0}
     with pytest.raises(ValueError, match="empty split"):
         validate_prepared(prepared)
-    assert benchmark_data.export_manifest(common, prepared, tmp_path / "speech.jsonl")
+    speech = benchmark_data.export_manifest(common, prepared, tmp_path / "speech.jsonl")
+    assert [(r["pair_id"], r["split"]) for r in speech] == [("p0", "train"), ("p1", "train"), ("p2", "dev")]
     assert benchmark_data.import_units(tmp_path / "speech.jsonl", units, prepared, tmp_path / "align-units")["pairs"] == 3
     _, packet = ArtifactStore(tmp_path / "align-units").get("p1")
     assert len(packet["original_units"]) == (8320 - 400) // 320 + 1
@@ -370,7 +371,7 @@ def test_saved_sentencepiece_teacher_restores_and_extracts_only_speech_rows(tmp_
     pytest.importorskip("fairseq")
     from alignment_transfer_s2ut.cli import parser_for
     from alignment_transfer_s2ut.smoke_pipeline import TINY_CONFIG
-    from alignment_transfer_s2ut.training import extract_attention, train
+    from alignment_transfer_s2ut.training import extract_attention, load_checkpoint, train
 
     source, speech = tmp_path / "original/text.jsonl", tmp_path / "speech.jsonl"
     config = tmp_path / "model.json"
@@ -379,9 +380,10 @@ def test_saved_sentencepiece_teacher_restores_and_extracts_only_speech_rows(tmp_
         dict(pair_id="a", split="train", ja_text="あい あ", en_text="a word"),
         dict(pair_id="b", split="train", ja_text="いあ い", en_text="other word"),
         dict(pair_id="c", split="dev", ja_text="あいい", en_text="a new word"),
+        dict(pair_id="held", split="test", ja_text="Ω", en_text="Ž"),
     ]
     write_jsonl(source, rows)
-    write_jsonl(speech, rows[1:])
+    write_jsonl(speech, rows[1:3])
     work = tmp_path / "training"
     command = ["--manifest", str(source), "--output", str(work), "--config", str(config),
                "--backend", "fairseq", "--tokenizer", "sentencepiece", "--max-updates", "2",
@@ -394,6 +396,11 @@ def test_saved_sentencepiece_teacher_restores_and_extracts_only_speech_rows(tmp_
     evidence = kokoro_runtime.restore_teacher(snapshot, restored, 2, source, speech, config)
     assert evidence["training_updates"] == 2 and evidence["pairs"] == 2
     checkpoint = restored / "checkpoint_best.pt"
+    saved = load_checkpoint(checkpoint)
+    assert saved["train_hash"] == text_manifest_hash(rows[:2])
+    assert saved["dev_hash"] == text_manifest_hash(rows[2:3])
+    with pytest.raises(ValueError, match="speech pair"):
+        verified_teacher_subset(saved, rows[1:], source)
     target = tmp_path / "attention"
     args = ["--manifest", str(speech), "--checkpoint", str(checkpoint), "--output", str(target), "--all-layers"]
     parser = parser_for("extract_t2tt_attention")
@@ -402,9 +409,10 @@ def test_saved_sentencepiece_teacher_restores_and_extracts_only_speech_rows(tmp_
     result = extract_attention(parser.parse_args([*args, "--teacher-training-manifest", str(source)]))
     assert result["pairs"] == 2
     assert not ArtifactStore(target).path("a").exists()
+    assert not ArtifactStore(target).path("held").exists()
     metadata, arrays = ArtifactStore(target).get("b")
     assert metadata["teacher_source_text_hash"] == text_manifest_hash(rows)
-    assert metadata["manifest_hash"] == text_manifest_hash(rows[1:])
+    assert metadata["manifest_hash"] == text_manifest_hash(rows[1:3])
     assert arrays["attention_layers"].shape[0] == TINY_CONFIG["backbone"]["decoder_layers"]
 
 

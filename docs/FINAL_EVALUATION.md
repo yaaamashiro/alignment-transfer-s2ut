@@ -9,14 +9,19 @@ Open [evaluate.ipynb](../notebooks/colab/evaluate.ipynb) from the notebook relea
 | `TRANSFER_EXPERIMENT_ID` | `transfer-fixed-v2` |
 | `DATA_CONFIG` | `configs/data/kokoro_jparacrawl.example.yaml` |
 | `EVALUATION_SPLIT` | `test` (default) or `dev` |
-| `TEST_CORPUS_ROOT` | Leave empty to use the example's `test_corpus_root` or specify the extended speech root |
+| `TEST_CORPUS_ROOT` | Optional override. When blank, use `test_corpus_root` from YAML if set, otherwise the original `CORPUS_ROOT` |
 | `EVALUATE_S2UT`, `COMPARE_DISTILLATION` | On |
 | `COMPARE_ANNEALED_DISTILLATION`, `COMPARE_MASK_DISTILLATION` | Off unless the corresponding run is complete |
 | `GENERATE_WAVEFORMS` | On for the first audio evaluation |
 | `ASR_BLEU`, `ASR_CHRF`, `BLASER`, `AUX_BLEU`, `UER`, `PAIRED_BOOTSTRAP` | On |
 | `BACKFILL_TRANSFER_BLEU`, `SYNC_SAVED_TRANSFER_BLEU`, `EVALUATE_T2TT_EXTERNAL` | Off |
 
-Keep the original `corpus_root`, `accepted_manifest` and training summary. The example reads the independent release from `/content/drive/MyDrive/ja-en-direct-s2st-corpus/migration-add-test`. Select its root, not the nested `test-only` folder. The combined `manifests/releases/{accepted.jsonl,summary.json}` must be complete. The original accepted Train/Dev byte stream must match the restored dataset lock and the registered model. For migrated releases the loader checks the published hashes, split identities and Test provenance before staging the accepted Test WAVs from `test-only/audio/16k`. An absent or empty Test split stops evaluation. Select `dev` explicitly for the original 1,453 pairs.
+Both workflows require a complete `manifests/releases/{accepted.jsonl,summary.json}` for Test. An absent or empty Test split stops evaluation. Select `dev` explicitly for development evaluation.
+
+- **Standard Train/Dev/Test release.** Use the same corpus root for training and evaluation. Leave both Test overrides blank. Registration hashes the entire accepted manifest, including Test, but exports only Train and Dev. Set `expected_pairs` to their combined accepted count or leave it null. Evaluation verifies the complete byte stream, including original ordering and every Test row, and records separate Train/Dev and Test hashes. No migration metadata is required.
+- **Train/Dev checkpoint with Test appended.** Keep the original training paths. The example sets `test_corpus_root` to `/content/drive/MyDrive/ja-en-direct-s2st-corpus/migration-add-test`. The accepted Train/Dev prefix must match the restored training lock. For migrated releases the loader also checks the published hashes, split identities and Test provenance before staging WAVs from `test-only/audio/16k`.
+
+Train supplies the parameter updates, vocabulary fitting and calibration batches. Dev supplies validation and checkpoint selection. The text teacher can retain the complete input identity while fitting tokenizers on Train and selecting on Dev. The training notebook extracts attention from the exported Train/Dev speech subset with the original teacher manifest supplied for split verification.
 
 Test uses the pinned frontend with the original dictionaries. Only UER needs reference units, extracted for Test with the registered HuBERT and KM100 configuration. No teacher, training, vocabulary fitting or checkpoint selection runs. Training BLEU backfill still uses Dev.
 

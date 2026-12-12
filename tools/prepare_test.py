@@ -15,7 +15,7 @@ from alignment_transfer_s2ut.progress import progress
 
 
 def verified_release(root, release, training_lock):
-    """Check the accepted train/dev byte stream against the original import receipt."""
+    """Bind a native release in full, or verify the original Train/Dev prefix of an extension."""
     summary_file = release / "summary.json"
     if not summary_file.is_file() or not (release / "accepted.jsonl").is_file():
         raise ValueError(f"Missing independent Test release at {release}. No Dev fallback.")
@@ -24,8 +24,11 @@ def verified_release(root, release, training_lock):
     lock = read_json(training_lock)
     if summary.get("complete") is not True or not summary.get("test", {}).get("accepted"):
         raise ValueError("Test requires a completed release with QC-accepted Test pairs. No Dev fallback.")
-    if lock["release_pairs"] != lock["total_pairs"] or lock["splits"]["test"]["pairs"]:
-        raise ValueError("expected the original train/dev-only training release")
+    # import_corpus hashes every accepted row but only exports Train and Dev.
+    registered_test = lock["release_pairs"] - lock["total_pairs"]
+    if (registered_test < 0 or lock["splits"]["test"]["pairs"] or
+            lock["total_pairs"] != sum(lock["splits"][s]["pairs"] for s in ("train", "dev"))):
+        raise ValueError("inconsistent training lock or Test rows in training data")
     original, combined, held_out = hashlib.sha256(), hashlib.sha256(), hashlib.sha256()
     migration = summary.get("migration")
     split_hashes = {s: hashlib.sha256() for s in ("train", "dev", "test")}
@@ -46,7 +49,7 @@ def verified_release(root, release, training_lock):
             if len(ids) % 4096 == 0:
                 progress("verify extended speech release", len(ids), summary["accepted_pairs"])
             if split != "test":
-                if rows:
+                if rows and (not registered_test or migration):
                     raise ValueError("Test must follow the unchanged Train/Dev prefix")
                 original.update(line)
                 texts.add(digest([raw["ja_text"], raw["en_text"]]))
@@ -69,8 +72,12 @@ def verified_release(root, release, training_lock):
     if (len(ids) != summary["accepted_pairs"] or any(counts[s] != summary[s]["accepted"]
             for s in ("train", "dev", "test")) or not rows):
         raise ValueError("accepted split counts differ from the release summary")
-    if (original.hexdigest() != lock["source_manifest_sha256"] or
-            any(counts[s] != lock["splits"][s]["pairs"] for s in ("train", "dev"))):
+    if any(counts[s] != lock["splits"][s]["pairs"] for s in ("train", "dev")):
+        raise ValueError("Train/Dev counts differ from registration")
+    if registered_test:
+        if counts["test"] != registered_test or combined.hexdigest() != lock["source_manifest_sha256"]:
+            raise ValueError("Train/Dev/Test release differs from the registered manifest")
+    elif original.hexdigest() != lock["source_manifest_sha256"]:
         raise ValueError("extended release does not preserve the original Train/Dev manifest and order")
     hashes = {s + ".jsonl": h.hexdigest() for s, h in split_hashes.items()}
     hashes["accepted.jsonl"] = combined.hexdigest()
@@ -95,8 +102,10 @@ def verified_release(root, release, training_lock):
             raise ValueError("Test pair overlaps Train/Dev: " + row["pair_id"])
     identity = dict(release=str(release), corpus_root=str(root), accepted_sha256=combined.hexdigest(),
                     summary_sha256=hashlib.sha256(summary_bytes).hexdigest(), test_sha256=held_out.hexdigest(),
-                    training_source_sha256=original.hexdigest(), training_lock_sha256=file_hash(training_lock),
+                    training_source_sha256=lock["source_manifest_sha256"], training_lock_sha256=file_hash(training_lock),
                     counts=dict(counts), release_hashes=hashes, migration=migration)
+    if registered_test:
+        identity["train_dev_sha256"] = original.hexdigest()
     return rows, identity
 
 

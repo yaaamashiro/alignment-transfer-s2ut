@@ -349,12 +349,53 @@ def test_held_out_audio_and_unit_reuse_across_vms(tmp_path, extended_release, mo
         prepare_test_units(manifest, data_lock, directory / "units", tmp_path / "assets")
 
 
-def test_test_comparison_cli_and_cold_snapshot_restore(tmp_path, extended_release, final_tools, monkeypatch):
+@pytest.mark.parametrize("mutation", ["train", "dev", "test", "missing", "duplicate", "training_leak"])
+def test_native_three_way_registration_rejects_changes(extended_release, tmp_path, mutation):
+    from alignment_transfer_s2ut.benchmark_data import import_corpus
+    from prepare_test import verified_release
+    root, release, _ = extended_release
+    source = release / "accepted.jsonl"
+    common = tmp_path / "native"
+    summary = release / "summary.json"
+    lock = import_corpus(source, root, common, summary=summary)
+    marker = common / "dataset-lock.json"
+    rows = read_jsonl(source)
+    if mutation == "training_leak":
+        lock["splits"]["test"]["pairs"] = 2
+        write_json(marker, lock, overwrite=True)
+    elif mutation == "duplicate":
+        rows[-1] = rows[-2]
+    elif mutation == "missing":
+        rows.pop()
+        write_json(summary, dict(read_json(summary), accepted_pairs=3, test=dict(accepted=1)), overwrite=True)
+    else:
+        next(row for row in rows if row["split"] == mutation)["en_text"] += " changed"
+    write_jsonl(source, rows, overwrite=True)
+    with pytest.raises(ValueError, match="registered manifest|duplicate|training lock"):
+        verified_release(root, release, marker)
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_test_comparison_cli_and_cold_snapshot_restore(tmp_path, extended_release, final_tools, monkeypatch, native):
+    from alignment_transfer_s2ut.benchmark_data import import_corpus
     from alignment_transfer_s2ut.colab_runtime import stage_session
     from prepare_test import stage_test
     tool, _ = final_tools
     root, release, lock = extended_release
+    if native:
+        source = release / "accepted.jsonl"
+        records = read_jsonl(source)
+        # A standard release can interleave splits in input order.
+        write_jsonl(source, [records[i] for i in (0, 2, 1, 3)], overwrite=True)
+        common = tmp_path / "native"
+        import_corpus(source, root, common, summary=release / "summary.json")
+        lock = common / "dataset-lock.json"
+        assert read_jsonl(common / "test.jsonl") == []
+        assert [r["pair_id"] for r in read_jsonl(common / "dev.jsonl")] == ["p1"]
     info = stage_test(root, release, lock, tmp_path / "vm", tmp_path / "packs")
+    if native:
+        assert info["train_dev_sha256"] == file_hash(tmp_path / "old/accepted.jsonl")
+        assert info["training_source_sha256"] == info["accepted_sha256"] != info["test_sha256"]
     folder = Path(info["directory"])
     manifest = folder / "test.jsonl"
     rows = read_jsonl(manifest)

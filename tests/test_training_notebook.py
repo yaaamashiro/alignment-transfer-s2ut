@@ -270,15 +270,15 @@ def test_audio_metric_requires_a_completed_waveform_stage_when_generation_is_off
     assert ns["final_inference_paths"]("baseline", True)[1] == "baseline-infer"
 
 
-def test_default_test_requires_extended_release_and_restores_training_only(tmp_path, monkeypatch):
+@pytest.mark.parametrize("extended", [False, True])
+def test_default_test_requires_release_and_restores_training_only(tmp_path, monkeypatch, extended):
     source, ns = namespace(tmp_path, "evaluate")
     assert ns["EVALUATION_SPLIT"] == "test"
     cfg = dict(corpus_root=str(tmp_path / "old"), accepted_manifest=str(tmp_path / "old/accepted.jsonl"))
     ns.update(execute_json=lambda *a, **kw: cfg, execute=lambda *a, **kw: None)
-    with pytest.raises(ValueError, match="TEST_CORPUS_ROOT"):
-        exec(source["input-settings"], ns)
-    root = tmp_path / "new"
-    cfg["test_corpus_root"] = str(root)
+    root = tmp_path / ("new" if extended else "old")
+    if extended:
+        cfg["test_corpus_root"] = str(root)
     with pytest.raises(FileNotFoundError, match="Test requires"):
         exec(source["input-settings"], ns)
     release = root / "manifests/releases"

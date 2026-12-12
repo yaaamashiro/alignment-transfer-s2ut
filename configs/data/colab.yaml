@@ -1,8 +1,11 @@
 # Select the read-only corpus input for this experiment.
 # Leave release_summary empty for a canonical speech manifest without a QC release.
 corpus_root: ""
+# Test defaults to corpus_root. Override only for an extended release.
+test_corpus_root: ""
 accepted_manifest: ""
 release_summary: ""
+# Accepted Train and Dev pairs only.
 expected_pairs: null
 teacher_source_manifest: ""
 teacher_updates: 200000

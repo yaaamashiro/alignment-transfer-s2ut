@@ -230,6 +230,10 @@ def compare(args):
         if not training or not args.release:
             raise ValueError("Test comparison requires the original training lock and verified Test release")
         corpus = read_json(args.release)
+        registered_test = training["release_pairs"] - training["total_pairs"]
+        if registered_test and (registered_test != len(rows) or
+                                corpus["accepted_sha256"] != training["source_manifest_sha256"]):
+            raise ValueError("Test data differs from the registered three-way release")
         if (corpus["training_source_sha256"] != training["source_manifest_sha256"]
                 or corpus["training_lock_sha256"] != file_hash(lock_path)
                 or corpus["manifest_hash"] != manifest_sha or corpus["counts"]["test"] != len(rows)):
