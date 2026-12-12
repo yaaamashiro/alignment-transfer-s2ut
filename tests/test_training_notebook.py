@@ -217,7 +217,8 @@ def test_evaluation_restores_models_and_scores_without_training(tmp_path, monkey
         calls.append(["python", "-m", module, *map(str, args)])
         if module == "alignment_transfer_s2ut.evaluate":
             write_json(Path(args[args.index("--output") + 1]), {"unit_error_rate": .2, "asr_bleu": None})
-    def final_stage(name, script, *args, output):
+    def final_stage(name, script, *args, output, restore_only=False):
+        assert not restore_only
         calls.append([name, script, *args])
         if script == "prepare_test.py":
             assert split == "test" and args[0] == "units" and output == tmp_path / "test-a/units"
