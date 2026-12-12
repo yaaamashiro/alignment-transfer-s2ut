@@ -161,8 +161,10 @@ def test_cascade_alone_skips_s2ut_and_isolates_environments(tmp_path, monkeypatc
     for key in ("restore-inputs", "registration", "restore-speech-artifacts", "restore-models", "evaluate"):
         exec(cells[key], ns)
     monkeypatch.setattr(colab, "checkout", lambda *a: tmp_path)
-    stages = []
+    stages, commands = [], []
     def execute(*cmd, **kw):
+        assert generate or "sources" in cmd
+        commands.append(cmd)
         if "sources" in cmd:
             assert split == "dev"
             return
@@ -170,12 +172,18 @@ def test_cascade_alone_skips_s2ut_and_isolates_environments(tmp_path, monkeypatc
         return type("Result", (), {"stdout": "1"})
     def stage(name, script, *args, **kw):
         stages.append(name)
+        if args[0] != "compare":
+            assert kw["restore_only"] is (not generate)
         assert split in name and "cascade" in name
         assert args[args.index("--split")+1] == split
-    colab.evaluate(execute, stage, python=sys.executable, root=tmp_path, persistent=tmp_path, scope=split, split=split,
-                    manifest=tmp_path / "manifest", config="cfg", revision="sha", s2ut=None, bleu=True,
-                    chrf=True, use_blaser=True, sonar="sonar", references="refs", generate=True, selection="all")
-    assert stages[-1].endswith("compare-all") and len(stages) == 6
+    for generate in (True, False):
+        stages.clear()
+        colab.evaluate(execute, stage, python=sys.executable, root=tmp_path, persistent=tmp_path, scope=split, split=split,
+                       manifest=tmp_path / "manifest", config="cfg", revision="sha", s2ut=None, bleu=True,
+                       chrf=True, use_blaser=True, sonar="sonar", references="refs", generate=generate, selection="all")
+        assert stages[-1].endswith("compare-all") and len(stages) == 6
+    install = ("apt-get", "install", "-y", "espeak-ng", "build-essential", "cmake")
+    assert commands.index(install) < commands.index(("espeak-ng", "--version"))
 
 
 def test_isolated_cascade_snapshot_cold_resume(cli, tmp_path, monkeypatch, benchmark_runtime):
@@ -218,3 +226,66 @@ def test_legacy_notebook_never_runs_inference(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "IPython.display", display)
     exec(cells["cascade"], ns)
     assert "combined" in ns
+
+
+def test_checkout_with_real_notebook_logger(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "tools"))
+    import cascade_colab as colab
+    cells, ns = namespace(tmp_path, "evaluate")
+    exec(cells["process-logging"], ns)
+    ns.update(LOGS=tmp_path / "logs", RELEASE_RECORD={"test": True})
+    execute = ns["execute"]
+    origin = tmp_path / "origin"
+    execute("git", "init", origin)
+    execute("git", "-C", origin, "-c", "user.name=Local", "-c", "user.email=test@example.org",
+            "commit", "--allow-empty", "-m", "fixture")
+    revision = (origin / ".git/logs/HEAD").read_text().split()[1]
+    target = tmp_path / "checkout"
+    assert colab.checkout(execute, str(target), str(origin), revision) == target
+    assert colab.checkout(execute, str(target), str(origin), revision) == target
+    with pytest.raises(ValueError, match="revision"):
+        colab.checkout(execute, str(target), str(origin), "HEAD")
+    (target / "untracked").touch()
+    with pytest.raises(ValueError, match="dirty"):
+        colab.checkout(execute, str(target), str(origin), revision)
+
+
+def test_dev_manifest_restore_without_prepared_data(tmp_path, benchmark_runtime):
+    from alignment_transfer_s2ut.colab_runtime import stage_session, identity_for
+    from alignment_transfer_s2ut.io import digest
+    cells, ns = namespace(tmp_path, "evaluate")
+    work, backup = tmp_path / "manifest", tmp_path / "backup"
+    prepared = tmp_path / "fairseq"
+    ns.update(EVALUATE_S2UT=False, EVALUATE_CASCADE=True, EVALUATION_SPLIT="dev",
+              MANIFEST=work / "manifest.jsonl", COMMON=tmp_path / "common", PREPARED=prepared)
+
+    def restore(name, module, *args, restore_only):
+        assert name == "full-manifest" and restore_only
+        command = list(map(str, [sys.executable, "-m", module, *args]))
+        prepared.mkdir()
+        write_json(prepared / "data-lock.json", {"example": True})
+        identity = identity_for(command, work)
+        frozen = tmp_path / "frozen"
+        write_jsonl(frozen / "manifest.jsonl", [{"pair_id": "dev1", "split": "dev"}])
+        write_json(frozen / "stage-complete.json", {"identity": digest(identity)})
+        benchmark_runtime.publish_packed(frozen, backup, identity, 1)
+        prepared.rename(tmp_path / "previous-vm")
+        assert stage_session(command, work, backup, restore_only=True)["reused"]
+
+    ns["run"] = restore
+    exec(cells["restore-speech-artifacts"], ns)
+    assert not prepared.exists()
+    assert read_jsonl(ns["MANIFEST"])[0]["pair_id"] == "dev1"
+
+
+def test_cascade_cpu_restore_does_not_start_sonar_or_require_cuda(tmp_path):
+    cells, ns = namespace(tmp_path, "evaluate")
+    commands = []
+    ns.update(EVALUATE_S2UT=False, EVALUATE_CASCADE=True, GENERATE_WAVEFORMS=False,
+              execute=lambda *cmd, **kw: commands.append(cmd), final_stage=lambda *a, **kw: commands.append(kw))
+    exec(cells["preflight"], ns)
+    exec(cells["evaluate"], ns)
+    ns["prepare_sonar"]("dev", [], restore_only=True)
+    assert len(commands) == 2
+    assert "--cuda" not in commands[0]
+    assert commands[1]["restore_only"] is True

@@ -1,6 +1,9 @@
 """Notebook orchestration. All child commands use the notebook's process logger."""
+import json
 import os
 from pathlib import Path
+import runpy
+import sys
 
 ARCHIVED_TEST = "test-43ec0be4e510877df2e3"
 
@@ -16,19 +19,29 @@ def checkout(execute, name, url, revision):
         execute("git", "clone", "--no-checkout", url, path, name=name + "-clone")
     execute("git", "-C", path, "fetch", "origin", revision, name=name + "-fetch")
     execute("git", "-C", path, "checkout", "--detach", revision, name=name + "-checkout")
-    for command, expected in [(["rev-parse", "HEAD"], revision), (["status", "--porcelain"], "")]:
-        result = execute("git", "-C", path, *command, capture_json=True, name=name + "-verify")
-        if result.stdout.strip() != expected:
-            raise ValueError("unexpected revision or dirty checkout: " + name)
+    # The notebook logger parses captured stdout as JSON before returning it.
+    probe = runpy.run_path(str(Path(__file__).with_name("colab_release.py")))["GIT_CHECKOUT_STATE"]
+    result = execute(sys.executable, "-c", probe, path, capture_json=True, name=name + "-verify")
+    state, = json.loads(result.stdout)
+    if state["actual_head"] != revision or state["worktree"] != "clean":
+        raise ValueError("unexpected revision or dirty checkout: " + name)
     return path
 
 
-def setup(execute):
-    benchmark = checkout(execute, "cascade-benchmark", "https://github.com/yaaamashiro/ja-en-direct-s2st-benchmark.git",
-                         "b0c0580b48a77f0113618438c60eb1f23c420e71")
+def setup(execute, *, generate):
     corpus = checkout(execute, "cascade-kokoro-corpus", "https://github.com/yaaamashiro/ja-en-direct-s2st-corpus.git",
                       "fd1a93049f997a0ef0640752e05aaa5e277d0e2c")
+    # Restoration needs the pinned YAML and original command paths, not the models.
+    if not generate:
+        return (Path("/content/cascade-benchmark"), corpus, Path("/content/cascade-asr-mt-venv/bin/python"),
+                Path("/content/cascade-kokoro-venv/bin/python"))
+    benchmark = checkout(execute, "cascade-benchmark", "https://github.com/yaaamashiro/ja-en-direct-s2st-benchmark.git",
+                         "b0c0580b48a77f0113618438c60eb1f23c420e71")
     env = clean_env()
+    execute("apt-get", "update", "-qq", env=env, name="kokoro-apt-update")
+    execute("apt-get", "install", "-y", "espeak-ng", "build-essential", "cmake",
+            env=env, name="kokoro-system-dependencies")
+    execute("espeak-ng", "--version", env=env, name="kokoro-espeak-check")
     interpreters = []
     for name, packages in [
         ("asr-mt", ["transformers==4.57.3", "accelerate==1.12.0", "soundfile==0.13.1",
@@ -74,7 +87,7 @@ def evaluate(execute, stage, *, python, root, persistent, scope, split, manifest
         # This exact completed experiment has pinned receipts. Never silently regenerate it.
         options.extend(["--legacy", legacy])
     else:
-        bench, corpus, asr_python, tts_python = setup(execute)
+        bench, corpus, asr_python, tts_python = setup(execute, generate=generate)
         upstream = []
         if split == "dev":
             # Resolve the stream map on this VM. Cached paths alone cannot restore local audio.
@@ -91,11 +104,12 @@ def evaluate(execute, stage, *, python, root, persistent, scope, split, manifest
         options.extend(upstream)
         if bleu or chrf:
             stage(prefix + "-metrics-asr", "cascade.py", "metrics-asr", *inputs, *upstream,
-                  "--asr-config", config, output=folder / "metrics-asr")
+                  "--asr-config", config, output=folder / "metrics-asr", restore_only=not generate)
             options.extend(["--asr", folder / "metrics-asr/predictions.jsonl"])
         if use_blaser:
             stage(prefix + "-metrics-blaser", "cascade.py", "metrics-blaser", *inputs, *upstream,
-                  "--references", references, python=sonar, output=folder / "metrics-blaser")
+                  "--references", references, python=sonar, output=folder / "metrics-blaser",
+                  restore_only=not generate)
             options.extend(["--blaser", folder / "metrics-blaser/predictions.jsonl", "--references", references])
     output = folder / ("compare-" + selection)
     name = prefix + "-compare-" + selection
