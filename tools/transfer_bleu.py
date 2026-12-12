@@ -186,7 +186,7 @@ def verified_state(work, snapshot, scratch, update):
         return plan, state
 
 
-def evaluation_model(config, weights, device):
+def evaluation_model(config, weights, device, *, load_dev=True):
     from fairseq import tasks
     from alignment_transfer_s2ut.benchmark import native_config
 
@@ -199,7 +199,8 @@ def evaluation_model(config, weights, device):
         cfg["model"]["arch"] = cfg["model"]["_name"]
     native = native_config(cfg)
     task = tasks.setup_task(native.task)
-    task.load_dataset("dev")
+    if load_dev:
+        task.load_dataset("dev")
     model = task.build_model(native.model)
     model.load_state_dict(weights, strict=True)
     model = (model.half() if cfg["common"]["fp16"] else model.float()).to(device)

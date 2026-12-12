@@ -24,11 +24,11 @@ The notebook defaults to explicit coefficients of 1.0 for KL and 10.0 for Mask. 
 | Notebook | Purpose |
 |---|---|
 | [training.ipynb](https://colab.research.google.com/github/Yaaamashiro/alignment-transfer-s2ut/blob/main/notebooks/colab/training.ipynb) | T2TT training, speech preprocessing, S2UT Baseline training, teacher construction, calibration, and training the three transfer conditions |
-| [evaluate.ipynb](https://colab.research.google.com/github/Yaaamashiro/alignment-transfer-s2ut/blob/main/notebooks/colab/evaluate.ipynb) | Checkpoint restoration, shared inference, dev evaluation, and comparison |
+| [evaluate.ipynb](https://colab.research.google.com/github/Yaaamashiro/alignment-transfer-s2ut/blob/main/notebooks/colab/evaluate.ipynb) | Checkpoint restoration, shared inference, independent Test or Dev evaluation, and comparison |
 
 1. Open `training.ipynb`, configure the data sources and experiment IDs, and enable the stages to run. The default IDs are `experiment-001` and `t2tt-001`. To reuse a trained T2TT model, specify its saved run ID and update count.
 2. Prepare audio ZIPs on a CPU runtime, then use a GPU runtime for training. `AUDIO_PACK_WORKERS` defaults to 2 and accepts values from 1 to 4. The Baseline trains for 400,000 updates. Review the top-p diagnostics, run calibration, and train the selected transfer conditions.
-3. Open `evaluate.ipynb`, use the same `EXPERIMENT_ID`, and select the conditions to compare.
+3. Open `evaluate.ipynb`, use the same `EXPERIMENT_ID`, and select the conditions to compare. [Final evaluation](docs/FINAL_EVALUATION.md) defaults to Test and requires an extended speech release. Select Dev explicitly for a Train/Dev-only release.
 
 See [Transfer BLEU](docs/TRANSFER_BLEU.md) for scheduled Aux-BLEU and ASR-BLEU during training and backfill from published checkpoints.
 

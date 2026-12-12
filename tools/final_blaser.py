@@ -8,7 +8,7 @@ from statistics import fmean
 from alignment_transfer_s2ut.data.manifest import manifest_hash
 from alignment_transfer_s2ut.io import ArtifactStore, digest, file_hash, local_path, read_json, read_jsonl, write_json
 from alignment_transfer_s2ut.progress import progress
-from final_evaluation import dev_rows, exact_ids
+from final_evaluation import evaluation_rows, exact_ids
 
 SONAR_REVISION = "9c2812289f6a9ba9492e431f6160c7f59224b5c1"
 ENCODER_REVISION = "a551c586dcf4a49c8fd847de369412d556a7f2f2"
@@ -104,7 +104,7 @@ def references(rows, output, device):
                 vectors = encode(encoder, [(p, m["audio_hash"]) for _, m, p in missing]).float().cpu().numpy()
                 for (key, metadata, _), vector in zip(missing, vectors, strict=True):
                     store.put(key, metadata, {"embedding": vector})
-            progress("BLASER Dev reference embeddings " + language, min(start + 4, len(rows)), len(rows))
+            progress("BLASER reference embeddings " + language, min(start + 4, len(rows)), len(rows))
         del encoder
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -178,13 +178,14 @@ def score(rows, args, output, device):
         scores.extend({"pair_id": row["pair_id"], "score": batch_scores[row["pair_id"]]["score"]} for row in batch)
         progress("reference-based BLASER 2.0", len(scores), len(rows))
     result = dict(identity=identity, score=fmean(row["score"] for row in scores), rows=scores)
-    write_json(output / "dev-blaser.json", result, overwrite=True)
+    write_json(output / (rows[0]["split"] + "-blaser.json"), result, overwrite=True)
     return dict(samples=len(scores), score=result["score"])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True)
+    parser.add_argument("--split", choices=("dev", "test"), default="dev")
     parser.add_argument("--output", required=True)
     parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
     parser.add_argument("--references")
@@ -195,7 +196,7 @@ def main():
         parser.error("supply --references, --record and --predictions together for reference-based scoring")
     import torch
     device = torch.device(args.device)
-    rows = dev_rows(args.manifest)
+    rows = evaluation_rows(args.manifest, args.split)
     result = (score(rows, args, Path(args.output), device) if args.references
               else references(rows, Path(args.output), device))
     print(json.dumps({key: value for key, value in result.items() if key != "ids"}, allow_nan=False), flush=True)
