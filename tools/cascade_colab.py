@@ -31,17 +31,15 @@ def checkout(execute, name, url, revision):
 def setup(execute, *, generate):
     corpus = checkout(execute, "cascade-kokoro-corpus", "https://github.com/yaaamashiro/ja-en-direct-s2st-corpus.git",
                       "fd1a93049f997a0ef0640752e05aaa5e277d0e2c")
-    # Restoration needs the pinned YAML and original command paths, not the models.
-    if not generate:
-        return (Path("/content/cascade-benchmark"), corpus, Path("/content/cascade-asr-mt-venv/bin/python"),
-                Path("/content/cascade-kokoro-venv/bin/python"))
-    benchmark = checkout(execute, "cascade-benchmark", "https://github.com/yaaamashiro/ja-en-direct-s2st-benchmark.git",
-                         "b0c0580b48a77f0113618438c60eb1f23c420e71")
+    benchmark = Path("/content/cascade-benchmark")
     env = clean_env()
-    execute("apt-get", "update", "-qq", env=env, name="kokoro-apt-update")
-    execute("apt-get", "install", "-y", "espeak-ng", "build-essential", "cmake",
-            env=env, name="kokoro-system-dependencies")
-    execute("espeak-ng", "--version", env=env, name="kokoro-espeak-check")
+    if generate:
+        benchmark = checkout(execute, "cascade-benchmark", "https://github.com/yaaamashiro/ja-en-direct-s2st-benchmark.git",
+                             "b0c0580b48a77f0113618438c60eb1f23c420e71")
+        execute("apt-get", "update", "-qq", env=env, name="kokoro-apt-update")
+        execute("apt-get", "install", "-y", "espeak-ng", "build-essential", "cmake",
+                env=env, name="kokoro-system-dependencies")
+        execute("espeak-ng", "--version", env=env, name="kokoro-espeak-check")
     interpreters = []
     for name, packages in [
         ("asr-mt", ["transformers==4.57.3", "accelerate==1.12.0", "soundfile==0.13.1",
@@ -50,6 +48,14 @@ def setup(execute, *, generate):
     ]:
         root = Path("/content/cascade-" + name + "-venv")
         python = root / "bin/python"
+        # Snapshot identity includes the resolved interpreter path and binary hash.
+        if not generate:
+            if not python.is_file():
+                execute("uv", "venv", "--python", "3.12", "--allow-existing", root, env=env, name=name + "-venv")
+            if not python.is_file():
+                raise FileNotFoundError(python)
+            interpreters.append(python)
+            continue
         execute("uv", "venv", "--python", "3.12", "--seed", "--allow-existing", root, env=env, name=name + "-venv")
         install = ["uv", "pip", "install", "--python", python]
         execute(*install, "--index-url", "https://download.pytorch.org/whl/cu126",
@@ -57,6 +63,8 @@ def setup(execute, *, generate):
         execute(*install, *packages, env=env, name=name + "-dependencies")
         execute(python, "-I", "-m", "pip", "check", env=env, name=name + "-check")
         interpreters.append(python)
+    if not generate:
+        return benchmark, corpus, *interpreters
     kokoro = interpreters[1]
     probe = execute(kokoro, "-I", "-c", "from pathlib import Path; import unidic; "
                     "p=Path(unidic.DICDIR)/'version'; print(int(p.is_file() and "

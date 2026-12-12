@@ -161,6 +161,11 @@ def test_cascade_alone_skips_s2ut_and_isolates_environments(tmp_path, monkeypatc
     for key in ("restore-inputs", "registration", "restore-speech-artifacts", "restore-models", "evaluate"):
         exec(cells[key], ns)
     monkeypatch.setattr(colab, "checkout", lambda *a: tmp_path)
+    monkeypatch.setattr(colab, "Path", lambda path: Path(str(path).replace("/content/", tmp_path.as_posix() + "/")))
+    for name in ("cascade-asr-mt", "cascade-kokoro"):
+        python = tmp_path / (name + "-venv/bin/python")
+        python.parent.mkdir(parents=True)
+        python.touch()
     stages, commands = [], []
     def execute(*cmd, **kw):
         assert generate or "sources" in cmd
@@ -284,8 +289,123 @@ def test_cascade_cpu_restore_does_not_start_sonar_or_require_cuda(tmp_path):
     ns.update(EVALUATE_S2UT=False, EVALUATE_CASCADE=True, GENERATE_WAVEFORMS=False,
               execute=lambda *cmd, **kw: commands.append(cmd), final_stage=lambda *a, **kw: commands.append(kw))
     exec(cells["preflight"], ns)
-    exec(cells["evaluate"], ns)
+    python = tmp_path / "alignment-sonar-venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    exec(cells["evaluate"].replace("/content/", tmp_path.as_posix() + "/"), ns)
     ns["prepare_sonar"]("dev", [], restore_only=True)
     assert len(commands) == 2
     assert "--cuda" not in commands[0]
     assert commands[1]["restore_only"] is True
+
+
+def test_restore_recreates_only_missing_interpreters(tmp_path, monkeypatch, benchmark_runtime):
+    import os
+    import shutil
+    import venv
+    from alignment_transfer_s2ut.colab_runtime import identity_for, stage_session
+    from alignment_transfer_s2ut.io import digest
+    monkeypatch.syspath_prepend(str(ROOT / "tools"))
+    import cascade_colab as colab
+
+    cells, ns = namespace(tmp_path, "evaluate")
+    ns.update(EVALUATE_S2UT=False, EVALUATE_CASCADE=True, GENERATE_WAVEFORMS=False)
+    content = tmp_path / "content"
+    monkeypatch.setattr(colab, "Path", lambda path: content / Path(path).relative_to("/content"))
+    monkeypatch.setattr(colab, "checkout", lambda *a: content / a[1])
+
+    def create(root):
+        venv.EnvBuilder(symlinks=os.name != "nt").create(root)
+        if os.name == "nt":
+            (root / "bin").mkdir()
+            shutil.copyfile(root / "Scripts/python.exe", root / "bin/python")
+
+    roots = [content / (name + "-venv") for name in ("cascade-asr-mt", "cascade-kokoro", "alignment-sonar")]
+    jobs = []
+    for i, root in enumerate(roots):
+        create(root)
+        work, backup = tmp_path / f"work{i}", tmp_path / f"backup{i}"
+        script = ROOT / "tools" / ("final_blaser.py" if i == 2 else "cascade.py")
+        command = list(map(str, [root / "bin/python", script, "--output", work]))
+        identity = identity_for(command, work)
+        assert str((root / "bin/python").resolve()) in identity["inputs"]
+        frozen = tmp_path / f"frozen{i}"
+        write_json(frozen / "stage-complete.json", {"identity": digest(identity)})
+        write_json(frozen / "result.json", {"id": i})
+        benchmark_runtime.publish_packed(frozen, backup, identity, 1)
+        root.rename(tmp_path / f"old{i}")
+        assert not Path(command[0]).exists()
+        with pytest.raises(ValueError, match="input/configuration changed"):
+            stage_session(command, work, backup, restore_only=True)
+        jobs.append((command, work, backup))
+
+    def execute(*cmd, **kwargs):
+        assert cmd[:3] == ("uv", "venv", "--python")
+        assert str(cmd[3]) == ("3.12" if cmd[-1] in roots[:2] else str(ns["PYTHON"]))
+        create(cmd[-1])
+
+    ns.update(execute=execute, final_stage=lambda *a, **kw: None)
+    exec(cells["evaluate"].replace("/content/", content.as_posix() + "/"), ns)
+    _, _, asr, tts = colab.setup(execute, generate=False)
+    sonar, _ = ns["prepare_sonar"]("dev", [], restore_only=True)
+    for i, (python, (cmd, work, backup)) in enumerate(zip([asr, tts, sonar], jobs)):
+        assert python.is_file() and str(python) == cmd[0]
+        assert stage_session(cmd, work, backup, restore_only=True)["reused"]
+        assert read_json(work / "result.json") == {"id": i}
+    # Replacing the executable must still fail, even with a verified local output.
+    sonar.rename(sonar.with_name("old-python"))
+    sonar.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="input/configuration changed"):
+        stage_session(cmd, work, backup, restore_only=True)
+
+
+def test_existing_three_systems_restore_without_gpu(tmp_path, monkeypatch):
+    from types import ModuleType
+    display = ModuleType("IPython.display")
+    display.Markdown = str
+    display.display = lambda *a: None
+    monkeypatch.setitem(sys.modules, "IPython.display", display)
+    cells, ns = namespace(tmp_path, "evaluate")
+    exec(cells["helpers"], ns)
+    scope = "test-43ec0be4e510877df2e3"
+    ns.update(EVALUATE_CASCADE=True, EVALUATE_S2UT=True, GENERATE_WAVEFORMS=False,
+              PAIRED_BOOTSTRAP=True, REPO=ROOT, RESEARCH_ROOT=tmp_path / "research",
+              TRANSFER_SUFFIX="-run-transfer-fixed-v2",
+              PERSISTENT=str(tmp_path / "experiment-001"), test_info=dict(scope=scope,
+              directory=str(tmp_path / "test"), training_lock_sha256="lock"),
+              baseline={"prepared": {"data_lock": {"common_dataset_lock_sha256": "lock"}}},
+              RESEARCH_CONDITIONS=[("distillation", "KL", True)])
+    python = tmp_path / "alignment-sonar-venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    restored, reports = [], {}
+    read_text = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda p, **kw: reports[p] if p in reports else read_text(p, **kw))
+
+    def execute(*cmd, **kw):
+        assert "alignment_transfer_s2ut.environment" in cmd and "--cuda" not in cmd
+
+    def run(name, module, *args, **kw):
+        if args[0] == "infer":
+            assert kw["restore_only"] and not kw["gpu"]
+            restored.append("infer")
+
+    def stage(name, script, *args, output, **kw):
+        if args[0] != "compare":
+            assert kw["restore_only"]
+            restored.append(script if script == "final_blaser.py" else args[0])
+            return
+        methods = ["baseline", "distillation"]
+        if script == "cascade.py":
+            assert "--legacy" in args and "--s2ut" in args
+            methods.insert(0, "cascade-kokoro")
+        reports[output / "comparison.json"] = json.dumps(dict(samples=1378, paired_bootstrap=[], models=[
+            dict(method=m, failures=0, metrics=dict.fromkeys(
+                ["asr_bleu", "asr_chrf", "blaser", "aux_bleu", "unit_error_rate"])) for m in methods]))
+
+    ns.update(execute=execute, run=run, final_stage=stage)
+    monkeypatch.delenv("S2ST_INPUT_MAP", raising=False)
+    for key in ("preflight", "restore-speech-artifacts", "evaluate", "cascade"):
+        exec(cells[key].replace("/content/", tmp_path.as_posix() + "/"), ns)
+    assert restored == ["units"] + ["infer", "asr", "aux"] * 2 + ["final_blaser.py"] * 3
+    assert len(ns["combined"]["models"]) == 3
