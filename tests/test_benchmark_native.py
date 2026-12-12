@@ -638,8 +638,19 @@ def test_final_aux_runs_fairseq_decoder_and_reuses_its_own_benchmark_score(nativ
     args = Namespace(manifest=root / "manifest.jsonl", record=root / "baseline.json",
                      device=device, output=root / "final-aux")
     result = tool.score_aux(args)
-    refs = {row["pair_id"]: row["en_text"] for row in tool.dev_rows(args.manifest)}
+    refs = {row["pair_id"]: row["en_text"] for row in tool.evaluation_rows(args.manifest, "dev")}
     assert result["scoring"] == score(result["rows"], refs)
     assert result["scoring"]["samples"] == len(refs)
     assert tool.score_aux(args) == result
+    # Supply the same speech under a held-out ID without changing any registered TSV.
+    rows = tool.evaluation_rows(args.manifest, "dev")
+    args.manifest = root / "test.jsonl"
+    args.split = "test"
+    args.output = root / "test-aux"
+    write_jsonl(args.manifest, [dict(r, split="test", pair_id="new-" + r["pair_id"]) for r in rows])
+    test_result = tool.score_aux(args)
+    assert test_result["scoring"] == result["scoring"]
+    assert test_result["rows"]["new-2"]["hypothesis"] == result["rows"]["2"]["hypothesis"]
+    assert tool.score_aux(args) == test_result
+    assert b.read_record(root / "baseline.json") == native_data.record
     assert file_hash(checkpoint) == sha

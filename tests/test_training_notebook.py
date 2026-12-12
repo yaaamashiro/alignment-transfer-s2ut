@@ -190,13 +190,17 @@ def test_training_text_stage_preserves_its_independent_paths_and_commands(tmp_pa
 
 
 @pytest.mark.parametrize("include_transfer", [False, True])
-def test_evaluation_restores_models_and_scores_without_training(tmp_path, monkeypatch, include_transfer):
+@pytest.mark.parametrize("split", ["dev", "test"])
+def test_evaluation_restores_models_and_scores_without_training(tmp_path, monkeypatch, include_transfer, split):
     source, ns = namespace(tmp_path, "evaluate")
     calls = []
     ns["RESEARCH_ROOT"] = tmp_path / "research"
     ns["BASELINE"] = tmp_path / "baseline.json"
     ns["MANIFEST"] = tmp_path / "manifest.jsonl"
-    ns.update(BLASER=False, PAIRED_BOOTSTRAP=include_transfer)
+    assert ns["EVALUATION_SPLIT"] == "test"
+    ns.update(EVALUATION_SPLIT=split, BLASER=False, PAIRED_BOOTSTRAP=include_transfer,
+              test_info={"scope": "test-a", "training_lock_sha256": "fixture", "directory": str(tmp_path / "test-a")},
+              baseline={"prepared": {"data_lock": {"common_dataset_lock_sha256": "fixture"}}})
     for name in ("DISTILLATION", "ANNEALED_DISTILLATION", "MASK_DISTILLATION"):
         ns["COMPARE_" + name] = include_transfer
     def execute_json(*args, **kw):
@@ -215,7 +219,13 @@ def test_evaluation_restores_models_and_scores_without_training(tmp_path, monkey
             write_json(Path(args[args.index("--output") + 1]), {"unit_error_rate": .2, "asr_bleu": None})
     def final_stage(name, script, *args, output):
         calls.append([name, script, *args])
+        if script == "prepare_test.py":
+            assert split == "test" and args[0] == "units" and output == tmp_path / "test-a/units"
+            return
+        assert args[args.index("--split") + 1] == split
+        assert split in name
         if args[0] == "compare":
+            assert ("--release" in args) == (split == "test")
             assert "--asr-bleu" in args and "--chrf" in args
             assert ("--bootstrap" in args) == include_transfer
             write_json(output / "comparison.json", {"models": [], "paired_bootstrap": [], "samples": 1453})
@@ -225,18 +235,26 @@ def test_evaluation_restores_models_and_scores_without_training(tmp_path, monkey
     monkeypatch.setitem(__import__("sys").modules, "IPython.display", display)
     exec(source["helpers"], ns)
     ns.update(execute_json=execute_json, run=run, final_stage=final_stage)
+    monkeypatch.delenv("S2ST_INPUT_MAP", raising=False)
+    exec(source["restore-speech-artifacts"], ns)
     exec(source["restore-models"], ns)
     exec(source["evaluate"], ns)
     assert len([c for c in calls if c[2:4] == ["alignment_transfer_s2ut.colab_runtime", "restore-training"]]) == (3 if include_transfer else 0)
     assert len([c for c in calls if c[2:4] == ["alignment_transfer_s2ut.benchmark", "infer"]]) == (4 if include_transfer else 1)
     for action in ("asr", "aux"):
         assert len([c for c in calls if c[1:3] == ["final_evaluation.py", action]]) == (4 if include_transfer else 1)
+    for call in calls:
+        if call[2:4] == ["alignment_transfer_s2ut.benchmark", "infer"]:
+            assert call[call.index("--output") + 1].endswith(split + "-predictions.jsonl")
+        if split == "test":
+            assert "alignment_transfer_s2ut.benchmark_data" not in call
     assert not any(c[2:4] == ["alignment_transfer_s2ut.benchmark", "train"] for c in calls)
     assert not any("alignment_transfer_s2ut.train_t2tt" in c for c in calls)
 
 
 def test_audio_metric_requires_a_completed_waveform_stage_when_generation_is_off(tmp_path):
     source, ns = namespace(tmp_path, "evaluate")
+    ns["EVALUATION_SPLIT"] = "dev"
     exec(source["helpers"], ns)
     calls = []
     ns.update(GENERATE_WAVEFORMS=False, corpus_common=lambda **kw: calls.append("common"),
@@ -252,8 +270,41 @@ def test_audio_metric_requires_a_completed_waveform_stage_when_generation_is_off
     assert ns["final_inference_paths"]("baseline", True)[1] == "baseline-infer"
 
 
+@pytest.mark.parametrize("extended", [False, True])
+def test_default_test_requires_release_and_restores_training_only(tmp_path, monkeypatch, extended):
+    source, ns = namespace(tmp_path, "evaluate")
+    assert ns["EVALUATION_SPLIT"] == "test"
+    cfg = dict(corpus_root=str(tmp_path / "old"), accepted_manifest=str(tmp_path / "old/accepted.jsonl"))
+    ns.update(execute_json=lambda *a, **kw: cfg, execute=lambda *a, **kw: None)
+    root = tmp_path / ("new" if extended else "old")
+    if extended:
+        cfg["test_corpus_root"] = str(root)
+    with pytest.raises(FileNotFoundError, match="Test requires"):
+        exec(source["input-settings"], ns)
+    release = root / "manifests/releases"
+    release.mkdir(parents=True)
+    for name in ("accepted.jsonl", "summary.json"):
+        (release / name).touch()
+    monkeypatch.setenv("S2ST_INPUT_MAP", "old")
+    exec(source["input-settings"], ns)
+    calls = []
+    def capture(*args, **kwargs):
+        assert kwargs["name"] == "verify-and-stage-test"
+        assert args[args.index("--root") + 1] == root
+        assert args[args.index("--release") + 1] == release
+        calls.append("test")
+        return {"scope": "test-a"}
+    ns.update(execute_json=capture, COMMON=tmp_path / "common",
+              corpus_common=lambda **kw: calls.append(kw),
+              corpus_stage_audio=lambda: None, corpus_prepare=lambda **kw: calls.append(kw),
+              corpus_baseline=lambda **kw: calls.append(kw))
+    exec(source["restore-inputs"], ns)
+    assert calls == [{"restore_only": True}, "test", {"restore_only": True}, {"restore_only": True}]
+
+
 def test_evaluation_preprocessing_is_restore_only(tmp_path):
     source, ns = namespace(tmp_path, "evaluate")
+    ns["EVALUATION_SPLIT"] = "dev"
     calls = []
     ns.update(corpus_common=lambda **kw: calls.append(kw),
               corpus_stage_audio=lambda: None, corpus_prepare=lambda **kw: calls.append(kw),
@@ -434,7 +485,7 @@ def test_primary_defaults_and_corpus_settings_are_independent_of_dataset_names(t
         monkeypatch.setenv(key, ns["os"].environ.get(key, ""))
     ns.update(CORPUS_ROOT_OVERRIDE=str(tmp_path / "other-corpus"),
               SOURCE_MANIFEST_OVERRIDE=str(tmp_path / "manifests/pairs.jsonl"),
-              RELEASE_SUMMARY_OVERRIDE="", config={})
+              RELEASE_SUMMARY_OVERRIDE="", EVALUATION_SPLIT="dev", config={})
     ns.update(execute_json=lambda *a, **kw: {"expected_pairs": None}, execute=lambda *a, **kw: None)
     exec(source["input-settings"], ns)
     assert ns["CORPUS_ROOT"] == tmp_path / "other-corpus"

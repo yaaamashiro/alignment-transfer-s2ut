@@ -1,4 +1,4 @@
-"""Score the final S2UT Dev set and retain aligned inputs for paired inference."""
+"""Score a complete S2UT evaluation split and retain aligned inputs for paired inference."""
 import argparse
 import csv
 from importlib.metadata import version
@@ -20,34 +20,35 @@ BOOTSTRAP_SAMPLES = 10_000
 BOOTSTRAP_SEED = 12345
 
 
-def dev_rows(manifest):
-    rows = load_manifest(manifest, "dev", check_audio=False)
-    if not rows:
-        raise ValueError("final evaluation requires a nonempty Dev split")
+def evaluation_rows(manifest, split):
+    rows = load_manifest(manifest, split, check_audio=False)
+    if split not in ("dev", "test") or not rows:
+        raise ValueError(f"final evaluation requires a nonempty Dev or Test split, requested {split}")
     return rows
 
 
 def exact_ids(rows, ids):
     indexed = {row["pair_id"]: row for row in rows}
     if len(rows) != len(indexed) or set(indexed) != set(ids):
-        raise ValueError("missing, unexpected or duplicate Dev prediction IDs")
+        raise ValueError("missing, unexpected or duplicate prediction IDs")
     return indexed
 
 
 def legacy_asr(backup, predictions, scratch):
-    """Recover only a verified legacy ASR report, without copying its waveform set."""
+    """Read the original Dev report or the separate final ASR stage from PR #18."""
     if not backup:
         return None
     from alignment_transfer_s2ut.colab_runtime import runtime
     for receipt in sorted(Path(backup).glob("*/snapshot.json"), reverse=True):
         state = read_json(receipt)
         command = state["identity"]["command"]
-        if ("dev-metrics.json" not in state["files"] or "--asr-config" not in command
+        report = "dev-asr.json" if "dev-asr.json" in state["files"] else "dev-metrics.json"
+        if (report not in state["files"] or "--asr-config" not in command
                 or "--predictions" not in command
                 or Path(command[command.index("--predictions") + 1]).resolve() != Path(predictions).resolve()):
             continue
         runtime().restore((receipt.parent, state), scratch)
-        return scratch / "dev-metrics.json"
+        return scratch / report
     return None
 
 
@@ -56,10 +57,16 @@ def score_asr(args):
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory() as temp:
-        previous = legacy_asr(args.legacy_backup, args.predictions, Path(temp) / "legacy")
-        return evaluate(SimpleNamespace(manifest=args.manifest, split="dev", predictions=args.predictions,
+        split = getattr(args, "split", "dev")
+        previous = None
+        if split == "dev":
+            for backup in (getattr(args, "previous_asr", None), args.legacy_backup):
+                previous = legacy_asr(backup, args.predictions, Path(temp) / "legacy")
+                if previous:
+                    break
+        return evaluate(SimpleNamespace(manifest=args.manifest, split=split, predictions=args.predictions,
                         units=None, asr_config=args.asr_config, device=args.device,
-                        output=out / "dev-asr.json", resume=True, overwrite=False),
+                        output=out / f"{split}-asr.json", resume=True, overwrite=False),
                         asr_cache=out / "hypotheses", previous_asr=previous)
 
 
@@ -72,22 +79,24 @@ def score_aux(args):
     from alignment_transfer_s2ut.colab_runtime import native_inputs
     from transfer_bleu import GenerationFailure, classify_decoder, evaluation_model
 
-    rows = dev_rows(args.manifest)
+    split = getattr(args, "split", "dev")
+    rows = evaluation_rows(args.manifest, split)
     ids = [row["pair_id"] for row in rows]
     refs = {row["pair_id"]: row["en_text"] for row in rows}
     record = read_record(args.record, verify_data=False)
     root = Path(record["data"])
     for name, sha in record["prepared"]["files"].items():
-        if (not name.endswith(".tsv") or Path(name).name == "dev.tsv") and file_hash(root / name) != sha:
+        if (not name.endswith(".tsv") or split == "dev" and Path(name).name == "dev.tsv") and file_hash(root / name) != sha:
             raise ValueError(f"registered Aux-BLEU input changed: {name}")
-    prepared = read_tsv(root / "dev.tsv", ("id", "src_audio", "src_n_frames", "tgt_audio", "tgt_n_frames"))
-    if set(prepared) != set(ids):
-        raise ValueError("prepared Aux-BLEU Dev IDs differ from manifest")
-    from alignment_transfer_s2ut.data.manifest import speech_audio_path
-    by_id = {row["pair_id"]: row for row in rows}
-    if any(speech_audio_path(prepared[key]["src_audio"], root) != Path(by_id[key]["ja_audio"])
-           for key in ids):
-        raise ValueError("prepared Aux-BLEU source audio differs from manifest")
+    order = ids
+    if split == "dev":
+        from alignment_transfer_s2ut.data.manifest import speech_audio_path
+        prepared = read_tsv(root / "dev.tsv", ("id", "src_audio", "src_n_frames", "tgt_audio", "tgt_n_frames"))
+        if set(prepared) != set(ids):
+            raise ValueError("prepared Aux-BLEU Dev IDs differ from manifest")
+        order = list(prepared)
+        if any(speech_audio_path(prepared[r["pair_id"]]["src_audio"], root) != Path(r["ja_audio"]) for r in rows):
+            raise ValueError("prepared Aux-BLEU source audio differs from manifest")
 
     maximum = bleu_policy()["max_aux_tokens"]
     policy = dict(decoder="encoder-attached target_letter", search="greedy", max_aux_tokens=maximum,
@@ -95,7 +104,7 @@ def score_aux(args):
     identity = dict(checkpoint_hash=record["checkpoint_hash"], manifest_hash=manifest_hash(rows), policy=policy,
                     implementation_sha256=file_hash(Path(bleu_monitor.__file__)))
     directory = Path(args.output)
-    output = directory / "dev-aux.json"
+    output = directory / f"{split}-aux.json"
     cache = directory / "hypotheses"
     if output.is_file():
         saved = read_json(output)
@@ -106,7 +115,7 @@ def score_aux(args):
         "nonfinite auxiliary translation logits", "auxiliary decoding reached max_aux_tokens without EOS"})
     records = {}
     missing = []
-    for index, key in enumerate(prepared):
+    for index, key in enumerate(order):
         path = cache / (digest(key) + ".json")
         if path.is_file():
             saved = read_json(path)
@@ -118,10 +127,17 @@ def score_aux(args):
     if missing:
         with native_inputs(), torch.inference_mode():
             state = load_native(record["checkpoint"])
-            task, model = evaluation_model(record["config"], state["model"], args.device)
+            task, model = evaluation_model(record["config"], state["model"], args.device, load_dev=split == "dev")
             del state
             model.eval()
-            dataset = task.dataset("dev")
+            if split == "test":
+                # The registered Test TSV stays empty. Fairseq's S2S dataset inherits
+                # this same acoustic frontend. Greedy decoding only needs sources.
+                from fairseq.data.audio.speech_to_text_dataset import SpeechToTextDataset
+                dataset = SpeechToTextDataset("test", False, task.data_cfg,
+                    [r["ja_audio"] for r in rows], [1] * len(rows), ids=ids)
+            else:
+                dataset = task.dataset("dev")
             if len(dataset) != len(ids):
                 raise ValueError("Aux-BLEU Fairseq dataset/ID mapping differs")
             dtype = next(model.parameters()).dtype
@@ -143,7 +159,7 @@ def score_aux(args):
 def asr_scores(ids, refs, hypotheses, *, chrf):
     from sacrebleu.metrics import BLEU, CHRF
     if any(set(values) != set(ids) for values in (refs, hypotheses)):
-        raise ValueError("ASR references and hypotheses must cover the same complete Dev IDs")
+        raise ValueError("ASR references and hypotheses must cover the same complete evaluation IDs")
     text, references = [hypotheses[key] for key in ids], [[refs[key] for key in ids]]
     metrics = {"asr_bleu": BLEU(tokenize="13a")}
     if chrf:
@@ -161,11 +177,11 @@ def paired_bootstrap(rows, *, samples=BOOTSTRAP_SAMPLES, seed=BOOTSTRAP_SEED):
 
     ids = [row["pair_id"] for row in rows]
     if not ids or len(ids) != len(set(ids)) or samples < 1:
-        raise ValueError("paired bootstrap requires nonempty unique Dev IDs and resamples")
+        raise ValueError("paired bootstrap requires nonempty unique evaluation IDs and resamples")
     first = rows[0]["hypotheses"]
     methods = list(first)
     if "baseline" not in methods or len(methods) < 2 or any(set(row["hypotheses"]) != set(methods) for row in rows):
-        raise ValueError("paired bootstrap requires Baseline and the same methods for every Dev ID")
+        raise ValueError("paired bootstrap requires Baseline and the same methods for every evaluation ID")
     methods = ["baseline", *[name for name in methods if name != "baseline"]]
     systems = [(name, [row["hypotheses"][name] for row in rows]) for name in methods]
     refs = [[row["reference"] for row in rows]]
@@ -202,10 +218,26 @@ def write_csv(path, rows, fields):
 
 
 def compare(args):
-    rows = dev_rows(args.manifest)
+    split = getattr(args, "split", "dev")
+    rows = evaluation_rows(args.manifest, split)
     ids = [row["pair_id"] for row in rows]
     refs = {row["pair_id"]: row["en_text"] for row in rows}
     manifest_sha = manifest_hash(rows)
+    lock_path = getattr(args, "training_lock", None)
+    training = read_json(lock_path) if lock_path else None
+    corpus = None
+    if split == "test":
+        if not training or not args.release:
+            raise ValueError("Test comparison requires the original training lock and verified Test release")
+        corpus = read_json(args.release)
+        registered_test = training["release_pairs"] - training["total_pairs"]
+        if registered_test and (registered_test != len(rows) or
+                                corpus["accepted_sha256"] != training["source_manifest_sha256"]):
+            raise ValueError("Test data differs from the registered three-way release")
+        if (corpus["training_source_sha256"] != training["source_manifest_sha256"]
+                or corpus["training_lock_sha256"] != file_hash(lock_path)
+                or corpus["manifest_hash"] != manifest_sha or corpus["counts"]["test"] != len(rows)):
+            raise ValueError("Test release does not match the training lock or evaluation manifest")
     by_model, pairs = {}, []
     paired = [{"pair_id": key, "reference": refs[key], "hypotheses": {}} for key in ids]
     common = None
@@ -214,11 +246,13 @@ def compare(args):
         raise ValueError("paired bootstrap requires ASR-BLEU")
     if args.asr_bleu or args.chrf:
         if not args.asr_config or any(run[3] == "-" for run in args.run):
-            raise ValueError("ASR scoring requires the same configuration and complete Dev hypotheses for all conditions")
+            raise ValueError("ASR scoring requires the same configuration and complete hypotheses for all conditions")
     if any(len({run[column] == "-" for run in args.run}) != 1 for column in range(2, 7)):
         raise ValueError("each selected metric must cover every comparison condition")
     for name, registration, prediction_file, asr_file, uer_file, aux_file, blaser_file in args.run:
         record = read_json(registration)
+        if training and record["prepared"]["data_lock"]["common_dataset_lock_sha256"] != file_hash(lock_path):
+            raise ValueError("registered model belongs to another training corpus")
         sha = record["checkpoint_hash"]
         predictions = exact_ids(read_jsonl(prediction_file) if prediction_file != "-" else [
             {"pair_id": key} for key in ids], ids)
@@ -272,7 +306,7 @@ def compare(args):
                 aux = saved["rows"]
                 exact_ids(list(aux.values()), ids)
                 if set(aux) != set(ids) or any(aux[k]["pair_id"] != k for k in ids):
-                    raise ValueError("Aux-BLEU hypothesis keys disagree with Dev IDs")
+                    raise ValueError("Aux-BLEU hypothesis keys disagree with evaluation IDs")
                 results[key] = dict(saved["scoring"], score=saved["scoring"]["bleu"], policy=identity["policy"])
             else:
                 if identity["predictions_hash"] != file_hash(prediction_file):
@@ -307,12 +341,13 @@ def compare(args):
                               aux_error=aux.get(key, {}).get("error")))
     statistics = paired_bootstrap(paired) if args.bootstrap else []
     out = Path(args.output)
-    result = dict(split="dev", samples=len(ids), sample_ids=ids, manifest_hash=manifest_sha,
+    result = dict(split=split, samples=len(ids), sample_ids=ids, manifest_hash=manifest_sha,
+                  training_corpus=training, evaluation_corpus=corpus or training,
                   revision=args.revision, asr_model=read_json_asr(args.asr_config), models=list(by_model.values()),
                   paired_bootstrap=statistics)
-    write_jsonl(out / "dev-pairs.jsonl", pairs, overwrite=True)
+    write_jsonl(out / f"{split}-pairs.jsonl", pairs, overwrite=True)
     if any(pair["hypotheses"] for pair in paired):
-        write_jsonl(out / "dev-asr-pairs.jsonl", paired, overwrite=True)
+        write_jsonl(out / f"{split}-asr-pairs.jsonl", paired, overwrite=True)
     write_csv(out / "comparison.csv",
               [dict(method=name, **{k: v["score"] if v else None for k, v in model["metrics"].items()})
                for name, model in by_model.items()], ("method", *METRICS))
@@ -337,15 +372,19 @@ def main():
         child.add_argument("--output", required=True)
         if command != "bootstrap":
             child.add_argument("--manifest", required=True)
+            child.add_argument("--split", choices=("dev", "test"), default="dev")
         if command in ("asr", "aux"):
             child.add_argument("--device", default="cuda")
         if command == "asr":
             child.add_argument("--predictions", required=True)
             child.add_argument("--asr-config", required=True)
             child.add_argument("--legacy-backup")
+            child.add_argument("--previous-asr")
         if command == "aux":
             child.add_argument("--record", required=True)
         if command == "compare":
+            child.add_argument("--training-lock")
+            child.add_argument("--release")
             child.add_argument("--run", nargs=7, action="append", required=True)
             child.add_argument("--revision", required=True)
             child.add_argument("--asr-config")
